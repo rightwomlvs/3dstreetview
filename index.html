@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>3D 無人機 FPV 街景步行模擬器</title>
+
+  <script>
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, contextAttributes) {
+      if (type === 'webgl' || type === 'webgl2') {
+        contextAttributes = contextAttributes || {};
+        contextAttributes.failIfMajorPerformanceCaveat = false;
+      }
+      return originalGetContext.call(this, type, contextAttributes);
+    };
+  </script>
+
+  <link rel="stylesheet" href="https://js.arcgis.com/4.29/esri/themes/dark/main.css" />
+
+  <style>
+    /* 2. UI 與 CSS 佈局 */
+    body, html {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000;
+      font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+      user-select: none;
+    }
+
+    #viewDiv {
+      width: 100%;
+      height: 100%;
+      position: absolute;
+      top: 0;
+      left: 0;
+    }
+
+    /* Loading 遮罩與 Spinner */
+    #loading {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      background: rgba(0, 0, 0, 0.8);
+      z-index: 9999;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      color: #0f0;
+      transition: opacity 0.5s ease;
+    }
+    .spinner {
+      width: 50px;
+      height: 50px;
+      border: 5px solid #0f0;
+      border-top-color: transparent;
+      border-radius: 50%;
+      animation: spin 1s linear infinite;
+      margin-bottom: 20px;
+    }
+    @keyframes spin { 100% { transform: rotate(360deg); } }
+
+    /* HUD (Heads Up Display) */
+    #hud {
+      position: absolute;
+      top: 20px;
+      left: 20px;
+      color: #0f0;
+      font-family: monospace;
+      font-size: 24px;
+      text-shadow: 0 0 5px #000;
+      z-index: 10;
+      pointer-events: none;
+    }
+
+    /* 選單與搜尋 (左上角 HUD 下方) */
+    #menu-container {
+      position: absolute;
+      top: 90px;
+      left: 20px;
+      z-index: 10;
+      background: rgba(0, 0, 0, 0.6);
+      padding: 15px;
+      border: 1px solid #0f0;
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    select, input, button {
+      background: rgba(0, 20, 0, 0.8);
+      color: #0f0;
+      border: 1px solid #0f0;
+      padding: 8px;
+      font-size: 14px;
+      outline: none;
+    }
+    button { cursor: pointer; }
+    button:active { background: #0f0; color: #000; }
+
+    /* 操作說明 */
+    #controls-hint {
+      position: absolute;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      color: #0f0;
+      background: rgba(0, 0, 0, 0.5);
+      padding: 10px 20px;
+      border-radius: 20px;
+      font-size: 14px;
+      z-index: 10;
+      pointer-events: none;
+      text-align: center;
+      white-space: nowrap;
+    }
+    .mobile-hint { display: none; }
+    
+    @media (max-width: 768px) {
+      .desktop-hint { display: none; }
+      .mobile-hint { display: inline; }
+      #hud { font-size: 18px; }
+      #menu-container { top: 75px; padding: 10px; }
+    }
+
+    /* 虛擬搖桿 */
+    .joystick-zone {
+      position: absolute;
+      bottom: 60px;
+      width: 120px;
+      height: 120px;
+      z-index: 10;
+      touch-action: none; /* 防止畫面滾動 */
+    }
+    #joystick-left { left: 30px; }
+    #joystick-right { right: 30px; }
+    
+    .joystick-base {
+      width: 100%;
+      height: 100%;
+      background: rgba(255, 255, 255, 0.1);
+      border: 2px solid rgba(0, 255, 0, 0.5);
+      border-radius: 50%;
+      position: relative;
+    }
+    .joystick-stick {
+      width: 50px;
+      height: 50px;
+      background: rgba(0, 255, 0, 0.7);
+      border-radius: 50%;
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+    }
+  </style>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "@arcgis/core/": "https://js.arcgis.com/4.29/@arcgis/core/"
+      }
+    }
+  </script>
+</head>
+<body>
+
+  <div id="loading">
+    <div class="spinner"></div>
+    <div>初始化 3D 世界與 I3S 圖層中...</div>
+  </div>
+
+  <div id="viewDiv"></div>
+
+  <div id="hud">
+    ALT: <span id="hud-alt">200</span> m<br>
+    SPD: <span id="hud-spd">0</span> km/h
+  </div>
+
+  <div id="menu-container">
+    <select id="city-select">
+      <option value="" disabled selected>-- 選擇飛行起點 --</option>
+      <option value="121.564,25.033">臺北 (臺北101)</option>
+      <option value="121.462,25.011">新北 (板橋車站)</option>
+      <option value="121.234,25.047">桃園 (桃園機場)</option>
+      <option value="120.982,24.801">新竹 (新竹車站)</option>
+      <option value="120.6853,24.1370">臺中 (臺中火車站)</option>
+      <option value="120.479,23.479">嘉義 (嘉義車站)</option>
+      <option value="120.198,22.999">臺南 (臺南車站)</option>
+      <option value="120.300,22.611">高雄 (高雄85大樓)</option>
+      <option value="121.753,24.757">宜蘭 (宜蘭車站)</option>
+      <option value="121.606,23.987">花蓮 (花蓮車站)</option>
+    </select>
+    
+    <div style="display: flex; gap: 5px;">
+      <input type="text" id="search-input" placeholder="輸入景點名稱..." style="width: 130px;">
+      <button id="search-btn">搜尋</button>
+    </div>
+  </div>
+
+  <div id="controls-hint">
+    <span class="desktop-hint">W/S: 前進後退 | A/D: 轉向 | ↑/↓: 升降</span>
+    <span class="mobile-hint">請使用兩側虛擬搖桿進行飛行</span>
+  </div>
+
+  <div id="joystick-left" class="joystick-zone">
+    <div class="joystick-base">
+      <div id="stick-left" class="joystick-stick"></div>
+    </div>
+  </div>
+
+  <div id="joystick-right" class="joystick-zone">
+    <div class="joystick-base">
+      <div id="stick-right" class="joystick-stick"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    // 3. ArcGIS Maps SDK 匯入
+    import Map from "@arcgis/core/Map.js";
+    import SceneView from "@arcgis/core/views/SceneView.js";
+    import SceneLayer from "@arcgis/core/layers/SceneLayer.js";
+    import * as locator from "@arcgis/core/rest/locator.js";
+
+    // 狀態管理 (Game Loop Logic)
+    const droneState = {
+      forward: 0,   // 前進/後退: -1 ~ 1
+      turn: 0,      // 轉向: -1 ~ 1
+      vertical: 0,  // 升降: -1 ~ 1
+      maxSpeed: 2.0,     // 基礎位移單位
+      turnSpeed: 1.5,    // 轉向角度單位
+      currentSpeedKmH: 0 // 當前時速
+    };
+
+    // 內政部 I3S 建物圖層 API 列表
+    const i3sUrls = [
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/0", // 臺北
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/1", // 臺中
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/2", // 基隆
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/3", // 臺南
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/4", // 高雄
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/5", // 新北
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/6", // 宜蘭
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/7", // 桃園
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/8", // 嘉義市
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/9", // 新竹縣
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/10",// 苗栗
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/11",// 南投
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/12",// 彰化
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/13",// 新竹市
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/14",// 雲林
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/15",// 嘉義縣
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/16",// 屏東
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/17",// 花蓮
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/18",// 臺東
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/19",// 金門
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/20",// 澎湖
+      "https://i3s.nlsc.gov.tw/building/i3s/SceneServer/layers/21" // 連江
+    ];
+
+    // 初始化地圖與圖層
+    const map = new Map({
+      basemap: "satellite",
+      ground: "world-elevation"
+    });
+
+    // 批次加入 SceneLayer
+    i3sUrls.forEach(url => {
+      map.add(new SceneLayer({ url: url }));
+    });
+
+    // 初始化 SceneView
+    const view = new SceneView({
+      container: "viewDiv",
+      map: map,
+      camera: {
+        position: { longitude: 120.6853, latitude: 24.1370, z: 200 },
+        tilt: 75,
+        heading: 0
+      },
+      ui: { components: [] }, // 清除所有預設 UI
+      environment: {
+        background: { type: "color", color: [0, 0, 0, 1] },
+        atmosphereEnabled: true,
+        lighting: {
+          type: "sun",
+          date: new Date("2024-05-10T11:00:00Z"), // 特定日期的太陽光照
+          directShadowsEnabled: true
+        }
+      }
+    });
+
+    // 隱藏 Loading 遮罩
+    view.when(() => {
+      const loading = document.getElementById('loading');
+      loading.style.opacity = 0;
+      setTimeout(() => loading.style.display = 'none', 500);
+      requestAnimationFrame(gameLoop); // 啟動 Game Loop
+    });
+
+    // --- 鍵盤監聽 ---
+    const keys = {};
+    window.addEventListener("keydown", (e) => { keys[e.code] = true; updateStateFromKeys(); });
+    window.addEventListener("keyup", (e) => { keys[e.code] = false; updateStateFromKeys(); });
+
+    function updateStateFromKeys() {
+      // W/S 前進後退
+      if (keys["KeyW"]) droneState.forward = 1;
+      else if (keys["KeyS"]) droneState.forward = -1;
+      else droneState.forward = 0;
+
+      // A/D 左右轉向
+      if (keys["KeyA"]) droneState.turn = -1;
+      else if (keys["KeyD"]) droneState.turn = 1;
+      else droneState.turn = 0;
+
+      // Up/Down 升降
+      if (keys["ArrowUp"]) droneState.vertical = 1;
+      else if (keys["ArrowDown"]) droneState.vertical = -1;
+      else droneState.vertical = 0;
+    }
+
+    // --- 虛擬搖桿邏輯 ---
+    function setupJoystick(zoneId, stickId, callback) {
+      const zone = document.getElementById(zoneId);
+      const stick = document.getElementById(stickId);
+      const maxDist = 35; // 內圈可移動的最大半徑
+      let active = false;
+      let centerX, centerY;
+
+      const onStart = (e) => {
+        active = true;
+        const rect = zone.getBoundingClientRect();
+        centerX = rect.left + rect.width / 2;
+        centerY = rect.top + rect.height / 2;
+        onMove(e);
+      };
+
+      const onMove = (e) => {
+        if (!active) return;
+        e.preventDefault();
+        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+        
+        let dx = clientX - centerX;
+        let dy = clientY - centerY;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        
+        if (dist > maxDist) {
+          dx = (dx / dist) * maxDist;
+          dy = (dy / dist) * maxDist;
+        }
+        
+        stick.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+        
+        // 標準化 -1 到 1
+        const nx = dx / maxDist;
+        const ny = dy / maxDist;
+        callback(nx, ny);
+      };
+
+      const onEnd = () => {
+        active = false;
+        stick.style.transform = `translate(-50%, -50%)`;
+        callback(0, 0); // 歸零
+      };
+
+      zone.addEventListener("pointerdown", onStart);
+      window.addEventListener("pointermove", onMove, { passive: false });
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+    }
+
+    // 左搖桿 (X: Yaw 轉向, Y: Pitch 前進/後退) *注意搖桿往上是負的Y*
+    setupJoystick("joystick-left", "stick-left", (x, y) => {
+      droneState.turn = x;
+      droneState.forward = -y; // 往上推(負y) -> 前進(+1)
+    });
+
+    // 右搖桿 (Y: Throttle 升降)
+    setupJoystick("joystick-right", "stick-right", (x, y) => {
+      droneState.vertical = -y; // 往上推(負y) -> 上升(+1)
+    });
+
+
+    // --- 核心遊戲迴圈 (Game Loop) ---
+    const hudAlt = document.getElementById("hud-alt");
+    const hudSpd = document.getElementById("hud-spd");
+
+    function gameLoop() {
+      if (droneState.forward !== 0 || droneState.turn !== 0 || droneState.vertical !== 0) {
+        let cam = view.camera.clone();
+
+        // 1. 轉向
+        cam.heading += droneState.turn * droneState.turnSpeed;
+
+        // 2. 前進 (經緯度粗估計算)
+        const speed = droneState.forward * droneState.maxSpeed;
+        if (speed !== 0) {
+          const rad = cam.heading * (Math.PI / 180);
+          // 粗略計算: 1度緯度約等於 111,000 公尺
+          const latOffset = (speed * Math.cos(rad)) / 111000;
+          const lonOffset = (speed * Math.sin(rad)) / (111000 * Math.cos(cam.position.latitude * Math.PI / 180));
+          
+          cam.position.latitude += latOffset;
+          cam.position.longitude += lonOffset;
+        }
+
+        // 3. 高度升降與防撞
+        cam.position.z += droneState.vertical * (droneState.maxSpeed * 0.8);
+        if (cam.position.z < 10) cam.position.z = 10; // 防碰撞: 最低 10m
+
+        // 計算並寫入時速 (每幀位移量 * 60 FPS * 3.6 轉為 km/h)
+        droneState.currentSpeedKmH = Math.abs(speed * 60 * 3.6);
+
+        // 更新攝影機
+        view.camera = cam;
+      } else {
+        droneState.currentSpeedKmH = 0;
+      }
+
+      // 4. 同步更新 HUD
+      hudAlt.innerText = Math.floor(view.camera.position.z);
+      hudSpd.innerText = Math.floor(droneState.currentSpeedKmH);
+
+      requestAnimationFrame(gameLoop);
+    }
+
+    // --- 景點下拉選單與搜尋功能 ---
+    const locatorUrl = "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer";
+
+    // 1. 下拉選單跳轉
+    document.getElementById('city-select').addEventListener('change', (e) => {
+      const coords = e.target.value.split(',');
+      if (coords.length === 2) {
+        flyToLocation(parseFloat(coords[0]), parseFloat(coords[1]), 300);
+      }
+    });
+
+    // 2. 文字搜尋
+    const searchInput = document.getElementById('search-input');
+    const searchBtn = document.getElementById('search-btn');
+
+    async function executeSearch() {
+      const text = searchInput.value.trim();
+      if (!text) return;
+      searchBtn.innerText = "搜尋中...";
+      
+      try {
+        const results = await locator.addressToLocations(locatorUrl, {
+          address: { SingleLine: text },
+          maxLocations: 1
+        });
+
+        if (results && results.length > 0) {
+          const loc = results[0].location;
+          flyToLocation(loc.longitude, loc.latitude, 400);
+        } else {
+          alert("找不到該景點，請嘗試其他關鍵字！");
+        }
+      } catch (err) {
+        console.error("搜尋錯誤:", err);
+      } finally {
+        searchBtn.innerText = "搜尋";
+      }
+    }
+
+    searchBtn.addEventListener('click', executeSearch);
+    searchInput.addEventListener('keypress', (e) => {
+      if (e.key === 'Enter') executeSearch();
+    });
+
+    // 共用的平滑飛行跳轉函數
+    function flyToLocation(lon, lat, z) {
+      view.goTo({
+        position: { longitude: lon, latitude: lat, z: z },
+        tilt: 75,
+        heading: 0
+      }, { duration: 2000, easing: "ease-in-out" });
+    }
+  </script>
+</body>
+</html>
